@@ -12,7 +12,7 @@ python -m additional_functionality.fetch   # ручна перевірка API (
 pip install -r requirements-dev.txt && python -m pytest   # тести (~3 с)
 ```
 
-Змінні середовища: `TELEGRAM_BOT_TOKEN` (обов'язкова), `DATABASE_URL` (опційно; дефолт `sqlite+aiosqlite:///db.sqlite3`, відносно cwd). `postgres://` і `postgresql://` автоматично переписуються на `postgresql+asyncpg://` (деплой на Railway). `ECHERHA_PROXY` (опційно; HTTP-проксі `http://user:pass@host:port` для всіх запитів до echerha — Akamai віддає `403 Access Denied` на IP Railway, перевірено 2026-12-11 через `railway ssh`; SOCKS aiohttp без `aiohttp-socks` не вміє). `.env` і `db.sqlite3` у `.gitignore` — **не читай, не коміть і не виводь** вміст `.env`.
+Змінні середовища: `TELEGRAM_BOT_TOKEN` (обов'язкова), `DATABASE_URL` (опційно; дефолт `sqlite+aiosqlite:///db.sqlite3`, відносно cwd). `postgres://` і `postgresql://` автоматично переписуються на `postgresql+asyncpg://` (деплой на Railway). `ECHERHA_PROXY` (опційно; HTTP-проксі `http://user:pass@host:port` для всіх запитів до echerha — запасний варіант, якщо Akamai заблокує IP хостингу; SOCKS aiohttp без `aiohttp-socks` не вміє). `.env` і `db.sqlite3` у `.gitignore` — **не читай, не коміть і не виводь** вміст `.env`.
 
 ## Архітектура
 
@@ -37,7 +37,7 @@ additional_functionality/
 
 1. `/start` → `add_user_if_not_exists_simple`.
 2. «🟡 Вибрати…» → FSM `Cfg.waiting_kpp` (пошук підрядка в `title` через `find_data`) → `Cfg.waiting_threshold` (формат `<дні> <години> <хвилини>`) → `set_user_threshold_database` (upsert по `(user_id, kpp_id)`).
-3. «🟢 Почати перевірку» → `task_manager.start_task(user_id, send_periodic_data(...))`. Одна таска на користувача кожні `INTERVAL`=30 с робить **один запит на кожну країну** його КПП і перевіряє всі КПП з цієї відповіді.
+3. «🟢 Почати перевірку» → `task_manager.start_task(user_id, send_periodic_data(...))`. Одна таска на користувача кожні `INTERVAL`=30 с робить **один запит на кожну країну** його КПП і перевіряє всі КПП з цієї відповіді. Кнопки «Почати»/«Зупинити» також ставлять/знімають рядок у `active_monitoring`; при старті `main()` → `restore_monitoring()` перезапускає таски для цих користувачів (без КПП — прапорець знімається; заблокував бота — теж), оновлює статус і шле «🔄 Бот перезапустився…».
 4. Якщо `wait_time > threshold` — запускається серія `_send_alert_burst`: повідомлення **5 разів з паузою 5 с**. Серія йде окремою таскою (не блокує цикл), для пари `(user_id, kpp_id)` одночасно лише одна (`active_alerts`); коли серія закінчилась, а умова ще тримається — стартує нова. Це навмисно: алерт має будити людину.
 5. Якщо успішних запитів немає понад `BLIND_AFTER`=180 с — один раз «⚠️ дані недоступні», після відновлення один раз «✅».
 6. Статус «🟢/🔴 Моніторинг…» — одне закріплене повідомлення; його `message_id` зберігається в `user_table.status_message_id`, оновлюється через `edit_message_text`, при невдачі шлеться нове й пінниться.
@@ -46,6 +46,7 @@ additional_functionality/
 
 - `user_table`: `id` (Telegram user id, PK), `status_message_id`
 - `user_session`: PK `(user_id → user_table.id, kpp_id)`, `country_id`, `threshold` (секунди)
+- `active_monitoring`: PK `user_id → user_table.id`; рядок є = моніторинг увімкнений (для відновлення після рестарту). Окрема таблиця саме тому, що нову таблицю `create_all` створить сам, а нову колонку — ні. Якщо `init_db` створює її вперше (старої таблиці не було), вона одноразово заповнюється всіма `user_id` з `user_session` — щоб перший деплой цієї версії теж відновив моніторинг; далі не заповнюється.
 
 Зміна колонок існуючої таблиці `create_all` **не застосує** — потрібна ручна міграція або видалення `db.sqlite3` (спитай користувача, бо там реальні дані).
 
@@ -67,7 +68,8 @@ additional_functionality/
 ## Відомі підводні камені
 
 - **`DATABASE_URL` з `.env` ігнорується**: `bot.py` імпортує `db.db_setup` (яке читає `os.getenv` на рівні модуля) *до* виклику `load_dotenv()`. Працює лише справжня змінна середовища. Фікс — викликати `load_dotenv()` до імпортів `db`.
-- Таски моніторингу живуть лише в пам'яті: після рестарту бота вони не відновлюються, хоча закріплене повідомлення досі може показувати «🟢 Моніторинг активний».
+- Таски моніторингу живуть у пам'яті, але відновлюються при старті з `active_monitoring` (див. «Потік даних»). Під час редеплою на Railway старий і новий контейнери кілька секунд працюють разом: один `TelegramConflictError` у логах і можливий дубль алерту — норма.
+- **403 `Access Denied` від Akamai (2026-12-11)**: блокувалась конкретна вихідна IP Railway (`152.55.185.245`), не вся мережа/країна — після редеплою нова IP (`152.55.186.41`, теж NL/Railway) працювала без проксі. Без заголовків `X-Client-Locale`/`X-User-Agent` Akamai віддає такий самий 403 з будь-якого IP. Порядок дій: перевірити з контейнера (`railway ssh`, python лише `/app/.venv/bin/python`, `curl` немає) → Redeploy → якщо не допомогло, `ECHERHA_PROXY`.
 - `find_data` повертає **перше** збігнене за підрядком КПП і неявний `None`, якщо нічого не знайдено. Заголовки продубльовані у `fetch.py` і `slow_parsing.py`.
 - `fetch_data` тягне весь список КПП країни й фільтрує локально; цикл моніторингу його не використовує (лише `fetch_workload`).
 - Кеш і пауза живуть у пам'яті процесу й скидаються `close_session()`; у тестах фікстура `api` робить це на старті.
@@ -78,4 +80,4 @@ additional_functionality/
 
 ## Перевірка змін
 
-`python -m pytest`: `tests/test_fetch.py` (API проти локального aiohttp-сервера: 429, `Retry-After`, помилки), `tests/test_bot_loop.py` (цикл моніторингу з підміненими API/БД/Telegram: алерти, дедуп, «сліпота»), `tests/test_additional.py`. `tests/conftest.py` ставить фіктивний токен, бо `bot.py` створює `Bot` при імпорті. У тестах `asyncio.sleep` підмінений, щоб `sleep(5)` серії стискався. Реальне API echerha і Telegram тестами не покриті — для них `python -m additional_functionality.fetch` і живий запуск. Живий запуск бота потребує справжнього токена й може конфліктувати з уже запущеним інстансом (`TelegramConflictError`) — не запускай без потреби.
+`python -m pytest`: `tests/test_fetch.py` (API проти локального aiohttp-сервера: 429, `Retry-After`, помилки), `tests/test_bot_loop.py` (цикл моніторингу з підміненими API/БД/Telegram: алерти, дедуп, «сліпота», відновлення після рестарту), `tests/test_db.py` (DB-функції проти тимчасової SQLite), `tests/test_additional.py`. `tests/conftest.py` ставить фіктивний токен, бо `bot.py` створює `Bot` при імпорті. У тестах `asyncio.sleep` підмінений, щоб `sleep(5)` серії стискався. Реальне API echerha і Telegram тестами не покриті — для них `python -m additional_functionality.fetch` і живий запуск. Живий запуск бота потребує справжнього токена й може конфліктувати з уже запущеним інстансом (`TelegramConflictError`) — не запускай без потреби.

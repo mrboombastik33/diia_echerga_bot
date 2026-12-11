@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.fsm.context import FSMContext
 
@@ -17,7 +17,8 @@ from keyboard_markup import keyboard, cancel_keyboard
 
 from db.db_interaction import (init_db, get_user_thresholds_database, set_user_threshold_database,
                                add_user_if_not_exists_simple, show_user_data,
-                               get_status_message_id, set_status_message_id)
+                               get_status_message_id, set_status_message_id,
+                               set_monitoring_active, get_active_monitoring_users)
 from additional_functionality.slow_parsing import find_data
 from additional_functionality.task_manager import TaskManager
 
@@ -173,6 +174,47 @@ async def send_periodic_data(user_id: int, interval: int):
 
 
 
+async def _remember_monitoring(user_id: int, active: bool):
+    """Зберігає в БД, чи увімкнений моніторинг (для відновлення після рестарту).
+
+    Збій БД не має ламати саму кнопку: моніторинг у памʼяті вже запущено/зупинено.
+    """
+    try:
+        await set_monitoring_active(user_id, active)
+    except Exception:
+        logging.exception("Не вдалося зберегти стан моніторингу для юзера %s", user_id)
+
+
+async def restore_monitoring():
+    """При старті бота відновлює моніторинг тим, у кого він був увімкнений до рестарту."""
+    try:
+        user_ids = await get_active_monitoring_users()
+    except Exception:
+        logging.exception("Не вдалося прочитати, у кого був увімкнений моніторинг")
+        return
+
+    for user_id in user_ids:
+        if task_manager.is_active(user_id):
+            continue
+        try:
+            if not await get_user_thresholds_database(user_id):
+                await set_monitoring_active(user_id, False)
+                continue
+            task_manager.start_task(user_id, send_periodic_data(user_id, INTERVAL))
+            logging.info("Моніторинг відновлено після рестарту для юзера %s", user_id)
+            await update_status_message(user_id, "🟢 Моніторинг активний")
+            await bot.send_message(
+                user_id, "🔄 Бот перезапустився, моніторинг відновлено автоматично.", reply_markup=keyboard
+            )
+        except TelegramForbiddenError:
+            # Користувач заблокував бота — стежити й слати алерти нікому
+            logging.warning("Юзер %s заблокував бота, моніторинг не відновлюю", user_id)
+            task_manager.stop_tasks(user_id)
+            await _remember_monitoring(user_id, False)
+        except Exception:
+            logging.exception("Помилка при відновленні моніторингу для юзера %s", user_id)
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
@@ -199,6 +241,7 @@ async def start_checking(message: Message, state: FSMContext):
         user_id,
         send_periodic_data(user_id, INTERVAL)
     )
+    await _remember_monitoring(user_id, True)
     await update_status_message(user_id, "🟢 Моніторинг активний")
     await message.answer(f"✅ Запустив перевірку. Дані приходитимуть кожні {INTERVAL} секунд.", reply_markup=keyboard)
 
@@ -208,6 +251,7 @@ async def start_checking(message: Message, state: FSMContext):
 async def stop_checking(message: Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
+    await _remember_monitoring(user_id, False)
     if task_manager.is_active(user_id):
         task_manager.stop_tasks(user_id)
         await update_status_message(user_id, "🔴 Моніторинг зупинено")
@@ -324,6 +368,7 @@ async def show_kpp_settings(message: Message, state: FSMContext):
 
 async def main():
     await init_db()
+    await restore_monitoring()
     try:
         await dp.start_polling(bot)
     finally:

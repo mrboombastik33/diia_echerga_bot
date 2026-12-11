@@ -1,13 +1,23 @@
 import sqlalchemy as sa
 from db.db_setup import engine, async_session, Base
-from sqlalchemy import select, update
+from sqlalchemy import select, update, delete
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def init_db():
     async with engine.begin() as conn:
+        had_monitoring_table = await conn.run_sync(
+            lambda sync_conn: sa.inspect(sync_conn).has_table(ActiveMonitoring.__tablename__)
+        )
         await conn.run_sync(Base.metadata.create_all)
+        if not had_monitoring_table:
+            # Перший старт версії з active_monitoring: раніше стан моніторингу ніде не зберігався,
+            # тож вважаємо увімкненим у всіх, хто має КПП — інакше після цього деплою моніторинг
+            # мовчки не відновився б. Далі таблиця вже є, і це більше не виконується.
+            await conn.execute(
+                sa.insert(ActiveMonitoring).from_select(["user_id"], select(UserSession.user_id).distinct())
+            )
 
 
 class User(Base):
@@ -24,6 +34,17 @@ class UserSession(Base):
     kpp_id: Mapped[int] = mapped_column(primary_key=True)
     country_id: Mapped[int] = mapped_column()
     threshold: Mapped[int] = mapped_column()
+
+
+class ActiveMonitoring(Base):
+    """Рядок є — у користувача увімкнений моніторинг; при старті бота його таска відновлюється.
+
+    Окрема таблиця, а не колонка в user_table: create_all створює нові таблиці сам,
+    а нову колонку в існуючій таблиці (Postgres на Railway) не додасть.
+    """
+    __tablename__ = "active_monitoring"
+
+    user_id: Mapped[int] = mapped_column(sa.ForeignKey("user_table.id"), primary_key=True)
 
 
 async def add_user_if_not_exists(user_id: int, session: AsyncSession):
@@ -101,3 +122,21 @@ async def set_status_message_id(user_id: int, message_id: int | None):
     async with async_session() as session:
         await session.execute(update(User).where(User.id == user_id).values(status_message_id=message_id))
         await session.commit()
+
+
+async def set_monitoring_active(user_id: int, active: bool):
+    async with async_session() as session:
+        if active:
+            await add_user_if_not_exists(user_id, session)
+            await session.flush()  # user_table раніше за active_monitoring (FK у Postgres)
+            if await session.get(ActiveMonitoring, user_id) is None:
+                session.add(ActiveMonitoring(user_id=user_id))
+        else:
+            await session.execute(delete(ActiveMonitoring).where(ActiveMonitoring.user_id == user_id))
+        await session.commit()
+
+
+async def get_active_monitoring_users() -> list[int]:
+    async with async_session() as session:
+        result = await session.execute(select(ActiveMonitoring.user_id))
+        return list(result.scalars().all())
