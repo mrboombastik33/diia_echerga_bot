@@ -18,3 +18,12 @@ cancel_keyboard = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True
 )
+
+
+def kpp_choice_keyboard(titles: list[str]) -> ReplyKeyboardMarkup:
+    """Кнопка на кожну повну назву КПП + «Скасувати»: натискання шле точну назву."""
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=title)] for title in titles]
+        + [[KeyboardButton(text="❌ Скасувати")]],
+        resize_keyboard=True,
+    )

@@ -519,3 +519,120 @@ async def test_main_restores_before_polling(monkeypatch):
     await botmod.main()
 
     assert calls == ["init_db", "restore", "polling"]
+
+
+# ---- вибір КПП за назвою ----
+
+LUZH_S = {"id": 86, "country_id": 167, "title": "Лужанка – Берегшурань (для вантажівок ≤ 7,5 тонн)"}
+LUZH_L = {"id": 79, "country_id": 167, "title": "Лужанка – Берегшурань (для порожніх вантажівок ≥ 7,5 тонн)"}
+
+
+class KppMsg(Msg):
+    def __init__(self, text):
+        super().__init__()
+        self.text = text
+        self.markups = []
+
+    async def answer(self, text, reply_markup=None, **kw):
+        self.answers.append(text)
+        self.markups.append(reply_markup)
+
+
+class RecState:
+    def __init__(self):
+        self.data, self.state = {}, None
+
+    async def update_data(self, **kw):
+        self.data.update(kw)
+
+    async def set_state(self, st):
+        self.state = st
+
+
+@pytest.fixture
+def kpp_search(monkeypatch):
+    """Справжній search_kpps, підмінений лише список КПП від API."""
+    from additional_functionality import slow_parsing
+    rows = {"value": [LUZH_S, LUZH_L, KPP_A]}
+
+    async def fetch_workload():
+        return rows["value"]
+    monkeypatch.setattr(slow_parsing, "fetch_workload", fetch_workload)
+    return rows
+
+
+def _buttons(markup):
+    return [row[0].text for row in markup.keyboard]
+
+
+async def test_several_matches_offer_choice_and_keep_waiting(kpp_search):
+    msg, st = KppMsg("лужанка"), RecState()
+
+    await botmod.save_kpp(msg, st)
+
+    assert "оберіть" in msg.answers[-1]
+    assert _buttons(msg.markups[-1]) == [LUZH_S["title"], LUZH_L["title"], "❌ Скасувати"]
+    assert st.data == {} and st.state is None     # нічого не збережено, лишаємось у waiting_kpp
+
+
+async def test_choice_button_saves_exact_kpp(kpp_search):
+    """Натискання кнопки «≥ 7,5 т» — зберігається саме 79, а не перший збіг 86."""
+    msg, st = KppMsg(LUZH_L["title"]), RecState()
+
+    await botmod.save_kpp(msg, st)
+
+    assert st.data == {"kpp_id": 79, "country_id": 167}
+    assert st.state == botmod.Cfg.waiting_threshold
+    assert LUZH_L["title"] in msg.answers[-1]     # користувач бачить, що саме збережено
+
+
+async def test_single_match_saved_directly(kpp_search):
+    msg, st = KppMsg("ягод"), RecState()
+    await botmod.save_kpp(msg, st)
+    assert st.data == {"kpp_id": 1, "country_id": 10}
+    assert st.state == botmod.Cfg.waiting_threshold
+
+
+async def test_not_found_and_api_down_are_different(kpp_search):
+    msg, st = KppMsg("немає такого"), RecState()
+    await botmod.save_kpp(msg, st)
+    assert "не знайдено" in msg.answers[-1]
+
+    kpp_search["value"] = None
+    msg = KppMsg("лужанка")
+    await botmod.save_kpp(msg, st)
+    assert "Не вдалося отримати" in msg.answers[-1]
+    assert st.data == {} and st.state is None
+
+
+async def test_too_many_matches_ask_to_refine(kpp_search):
+    kpp_search["value"] = [{"id": i, "country_id": 1, "title": f"КПП {i}"} for i in range(botmod.MAX_KPP_CHOICES + 1)]
+    msg, st = KppMsg("кпп"), RecState()
+    await botmod.save_kpp(msg, st)
+    assert "Уточніть" in msg.answers[-1]
+    assert st.state is None
+
+
+# ---- рівні логів для Railway ----
+
+def test_info_goes_to_stdout_errors_to_stderr(capsys):
+    import logging
+    log = logging.getLogger("test_log_routing")
+    log.propagate = False
+    log.setLevel(logging.INFO)
+    handlers = botmod._log_handlers()          # створюємо після capsys — пишуть у перехоплені потоки
+    for h in handlers:
+        log.addHandler(h)
+    try:
+        log.info("інфо-рядок")
+        log.warning("попередження")
+        log.error("помилка")
+    finally:
+        for h in handlers:
+            log.removeHandler(h)
+
+    out, err = capsys.readouterr()
+    assert "INFO:test_log_routing:інфо-рядок" in out and "попередження" in out
+    assert "помилка" not in out
+    assert "ERROR:test_log_routing:помилка" in err
+    assert "інфо-рядок" not in err and "попередження" not in err

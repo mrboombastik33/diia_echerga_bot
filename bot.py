@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 import time
 import logging
 from dotenv import load_dotenv
@@ -13,13 +14,13 @@ from aiogram.fsm.context import FSMContext
 
 from additional_functionality.fetch import fetch_workload, get_entry, close_session
 from additional_functionality.additional import calc_time, parse_duration, get_wait_seconds
-from keyboard_markup import keyboard, cancel_keyboard
+from keyboard_markup import keyboard, cancel_keyboard, kpp_choice_keyboard
 
 from db.db_interaction import (init_db, get_user_thresholds_database, set_user_threshold_database,
                                add_user_if_not_exists_simple, show_user_data,
                                get_status_message_id, set_status_message_id,
                                set_monitoring_active, get_active_monitoring_users)
-from additional_functionality.slow_parsing import find_data
+from additional_functionality.slow_parsing import search_kpps
 from additional_functionality.task_manager import TaskManager
 
 
@@ -30,8 +31,26 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 INTERVAL = 30
 STALE_NOTE_AFTER = 60  # секунд; старші дані в кнопках позначаємо
 BLIND_AFTER = 180  # секунд без успішних запитів до попередження
+MAX_KPP_CHOICES = 10  # більше збігів — просимо уточнити назву
 
-logging.basicConfig(level=logging.INFO)
+
+def _log_handlers() -> list[logging.Handler]:
+    """INFO/WARNING → stdout, ERROR і вище → stderr.
+
+    Railway позначає як error усе, що йде в stderr, а logging за замовчуванням пише саме туди —
+    через це звичайні INFO-рядки світилися в Deploy Logs червоним.
+    """
+    fmt = logging.Formatter("%(levelname)s:%(name)s:%(message)s")
+    out = logging.StreamHandler(sys.stdout)
+    out.addFilter(lambda record: record.levelno < logging.ERROR)
+    err = logging.StreamHandler(sys.stderr)
+    err.setLevel(logging.ERROR)
+    for handler in (out, err):
+        handler.setFormatter(fmt)
+    return [out, err]
+
+
+logging.basicConfig(level=logging.INFO, handlers=_log_handlers())
 bot = Bot(TELEGRAM_BOT_TOKEN)
 dp = Dispatcher()
 
@@ -275,15 +294,32 @@ async def cancel_kpp_input(message: Message, state: FSMContext):
 
 @dp.message(Cfg.waiting_kpp, F.text)
 async def save_kpp(message: Message, state: FSMContext):
-    kpp_name = message.text
-    kpp_data = await find_data(kpp_name)
+    matches = await search_kpps(message.text)
 
-    if not kpp_data:
+    if matches is None:
+        await message.answer("⚠️ Не вдалося отримати список КПП від єЧерги. Спробуйте трохи пізніше.")
+        return
+    if not matches:
         await message.answer("КПП не знайдено. Спробуйте ще раз.")
         return
+    if len(matches) > MAX_KPP_CHOICES:
+        await message.answer(f"Знайдено {len(matches)} КПП. Уточніть назву.")
+        return
+    if len(matches) > 1:
+        # Лишаємось у waiting_kpp: кнопка шле повну назву, а точний збіг — рівно один КПП
+        await message.answer(
+            "Знайдено кілька КПП, оберіть потрібний:",
+            reply_markup=kpp_choice_keyboard([m["title"] for m in matches]),
+        )
+        return
 
-    await state.update_data(kpp_id=kpp_data[0], country_id = kpp_data[1])
-    await message.answer("КПП збережено. Тепер введіть час перевірки (наприклад: 10 7 5 - 10 днів 7 годин 5 хвилин)", reply_markup=cancel_keyboard)
+    kpp = matches[0]
+    await state.update_data(kpp_id=kpp["id"], country_id=kpp["country_id"])
+    await message.answer(
+        f"КПП «{kpp['title']}» збережено. Тепер введіть час перевірки "
+        "(наприклад: 10 7 5 - 10 днів 7 годин 5 хвилин)",
+        reply_markup=cancel_keyboard,
+    )
     await state.set_state(Cfg.waiting_threshold)
 
 
