@@ -2,6 +2,7 @@ import aiohttp
 import asyncio
 import uuid
 import logging
+import os
 import time
 
 WORKLOAD_URL = "https://back.echerha.gov.ua/api/v5/workload/1"
@@ -28,6 +29,15 @@ def _headers() -> dict:
         "X-Request-Id": str(uuid.uuid4()),
         "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
+
+
+def _proxy() -> str | None:
+    """Проксі для запитів до echerha (ECHERHA_PROXY), напр. http://user:pass@host:port.
+
+    Потрібен, коли Akamai блокує IP хостингу (403 Access Denied на Railway).
+    Читається при кожному запиті, тож порядок load_dotenv() не важливий.
+    """
+    return os.getenv("ECHERHA_PROXY") or None
 
 
 def _get_session() -> aiohttp.ClientSession:
@@ -102,7 +112,7 @@ async def fetch_workload(country_id: int | None = None, wait: bool = True) -> li
                 await asyncio.sleep(remaining)
 
             try:
-                async with _get_session().get(url, headers=_headers()) as resp:
+                async with _get_session().get(url, headers=_headers(), proxy=_proxy()) as resp:
                     if resp.status == 429:
                         _start_cooldown(resp, attempt)
                         if wait and attempt < len(RETRY_DELAYS):
