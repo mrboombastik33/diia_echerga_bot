@@ -370,3 +370,152 @@ async def test_show_data_unparseable_shows_na_not_zero(buttons, monkeypatch):
     monkeypatch.setattr(botmod, "get_entry", get_entry)
     await botmod.show_data(Msg(), FakeState())
     assert "Час очікування: н/д" in buttons.sent[-1][1]
+
+
+# ---- відновлення моніторингу після рестарту ----
+
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import SendMessage
+
+
+@pytest.fixture
+def restore(env, monkeypatch):
+    """env + підмінені стан моніторингу в БД і закріплене повідомлення."""
+    env.active = set()
+    env.status = []
+
+    async def get_active_monitoring_users():
+        return sorted(env.active)
+
+    async def set_monitoring_active(user_id, active):
+        (env.active.add if active else env.active.discard)(user_id)
+
+    async def update_status_message(user_id, text):
+        env.status.append((user_id, text))
+
+    monkeypatch.setattr(botmod, "get_active_monitoring_users", get_active_monitoring_users)
+    monkeypatch.setattr(botmod, "set_monitoring_active", set_monitoring_active)
+    monkeypatch.setattr(botmod, "update_status_message", update_status_message)
+    return env
+
+
+async def test_restore_starts_monitoring_and_notifies(restore):
+    restore.active = {USER}
+    restore.thresholds = [th(1, 99999)]
+    restore.rows_by_country = {10: [KPP_A]}
+
+    await botmod.restore_monitoring()
+
+    assert botmod.task_manager.is_active(USER)
+    assert await wait_for(lambda: restore.fetch_calls)        # цикл справді працює
+    assert restore.status == [(USER, "🟢 Моніторинг активний")]
+    assert any("відновлено" in text for _, text in restore.bot_msgs)
+
+
+async def test_restore_skips_and_clears_user_without_kpp(restore):
+    restore.active = {USER}
+    restore.thresholds = []
+
+    await botmod.restore_monitoring()
+
+    assert not botmod.task_manager.is_active(USER)
+    assert restore.active == set()
+    assert restore.bot_msgs == []
+
+
+async def test_restore_does_not_duplicate_running_task(restore):
+    restore.active = {USER}
+    restore.thresholds = [th(1, 99999)]
+    start(interval=0.5)
+    before = list(botmod.task_manager.user_tasks[USER])
+
+    await botmod.restore_monitoring()
+
+    assert botmod.task_manager.user_tasks[USER] == before
+    assert restore.bot_msgs == []
+
+
+async def test_restore_user_who_blocked_bot_is_stopped_and_cleared(restore, monkeypatch):
+    restore.active = {USER}
+    restore.thresholds = [th(1, 99999)]
+
+    async def blocked(user_id, text, **kw):
+        raise TelegramForbiddenError(method=SendMessage(chat_id=user_id, text=text),
+                                     message="Forbidden: bot was blocked by the user")
+    monkeypatch.setattr(botmod.bot, "send_message", blocked)
+
+    await botmod.restore_monitoring()
+    await asyncio.sleep(0.01)
+
+    assert not botmod.task_manager.is_active(USER)
+    assert restore.active == set()
+
+
+async def test_restore_survives_db_failure(restore, monkeypatch):
+    async def broken():
+        raise RuntimeError("БД недоступна")
+    monkeypatch.setattr(botmod, "get_active_monitoring_users", broken)
+
+    await botmod.restore_monitoring()   # не падає — бот має стартувати й без відновлення
+
+    assert not botmod.task_manager.is_active(USER)
+
+
+async def test_start_and_stop_buttons_persist_flag(restore):
+    restore.thresholds = [th(1, 99999)]
+    restore.rows_by_country = {10: [KPP_A]}
+
+    await botmod.start_checking(Msg(), FakeState())
+    assert restore.active == {USER}
+
+    await botmod.stop_checking(Msg(), FakeState())
+    assert restore.active == set()
+    assert not botmod.task_manager.is_active(USER)
+
+
+async def test_stop_clears_flag_even_if_task_already_gone(restore):
+    restore.active = {USER}   # напр. таска впала, а прапорець лишився
+    msg = Msg()
+    await botmod.stop_checking(msg, FakeState())
+    assert restore.active == set()
+    assert "неактивна" in msg.answers[-1]
+
+
+async def test_start_button_survives_db_failure(restore, monkeypatch):
+    restore.thresholds = [th(1, 99999)]
+
+    async def broken(user_id, active):
+        raise RuntimeError("БД недоступна")
+    monkeypatch.setattr(botmod, "set_monitoring_active", broken)
+    msg = Msg()
+
+    await botmod.start_checking(msg, FakeState())
+
+    assert botmod.task_manager.is_active(USER)
+    assert "Запустив" in msg.answers[-1]
+
+
+async def test_main_restores_before_polling(monkeypatch):
+    calls = []
+
+    async def init_db():
+        calls.append("init_db")
+
+    async def restore_monitoring():
+        calls.append("restore")
+
+    async def start_polling(bot):
+        calls.append("polling")
+
+    async def noop():
+        pass
+
+    monkeypatch.setattr(botmod, "init_db", init_db)
+    monkeypatch.setattr(botmod, "restore_monitoring", restore_monitoring)
+    monkeypatch.setattr(botmod.dp, "start_polling", start_polling)
+    monkeypatch.setattr(botmod, "close_session", noop)
+    monkeypatch.setattr(botmod.bot.session, "close", noop)
+
+    await botmod.main()
+
+    assert calls == ["init_db", "restore", "polling"]
