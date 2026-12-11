@@ -12,7 +12,7 @@ python -m additional_functionality.fetch   # ручна перевірка API (
 pip install -r requirements-dev.txt && python -m pytest   # тести (~3 с)
 ```
 
-Змінні середовища: `TELEGRAM_BOT_TOKEN` (обов'язкова), `DATABASE_URL` (опційно; дефолт `sqlite+aiosqlite:///db.sqlite3`, відносно cwd). `postgres://` і `postgresql://` автоматично переписуються на `postgresql+asyncpg://` (деплой на Railway). `.env` і `db.sqlite3` у `.gitignore` — **не читай, не коміть і не виводь** вміст `.env`.
+Змінні середовища: `TELEGRAM_BOT_TOKEN` (обов'язкова), `DATABASE_URL` (опційно; дефолт `sqlite+aiosqlite:///db.sqlite3`, відносно cwd). `postgres://` і `postgresql://` автоматично переписуються на `postgresql+asyncpg://` (деплой на Railway). `ECHERHA_PROXY` (опційно; HTTP-проксі `http://user:pass@host:port` для всіх запитів до echerha — Akamai віддає `403 Access Denied` на IP Railway, перевірено 2026-12-11 через `railway ssh`; SOCKS aiohttp без `aiohttp-socks` не вміє). `.env` і `db.sqlite3` у `.gitignore` — **не читай, не коміть і не виводь** вміст `.env`.
 
 ## Архітектура
 

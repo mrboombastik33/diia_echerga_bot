@@ -356,3 +356,24 @@ async def test_get_entry_unknown_kpp(api):
     api["handler"] = h
     entry, age = await f.get_entry(167, 999)
     assert entry is None and age is not None
+
+
+async def test_proxy_from_env(api, monkeypatch):
+    """З ECHERHA_PROXY запит іде через проксі (тут роль проксі грає тестовий сервер)."""
+    async def h(req, n):
+        return ok([ROW])
+    api["handler"] = h
+    proxy = f.WORKLOAD_URL.rsplit("/", 1)[0]
+    monkeypatch.setattr(f, "WORKLOAD_URL", "http://echerha.invalid/w")
+    monkeypatch.setenv("ECHERHA_PROXY", proxy)
+
+    assert await f.fetch_workload(167) == [ROW]
+    assert api["calls"][0].host == "echerha.invalid"
+
+
+async def test_empty_proxy_env_means_direct(api, monkeypatch):
+    async def h(req, n):
+        return ok([ROW])
+    api["handler"] = h
+    monkeypatch.setenv("ECHERHA_PROXY", "")
+    assert await f.fetch_workload(167) == [ROW]
