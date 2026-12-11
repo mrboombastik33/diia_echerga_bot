@@ -186,25 +186,54 @@ async def test_fetch_data_finds_target(api):
     assert await f.fetch_data(167, 999) is None
 
 
-async def test_find_data_by_name(api):
-    from additional_functionality.slow_parsing import find_data
+LUZH_S = {"id": 86, "country_id": 167, "title": "Лужанка – Берегшурань (для вантажівок ≤ 7,5 тонн)"}
+LUZH_L = {"id": 79, "country_id": 167, "title": "Лужанка – Берегшурань (для порожніх вантажівок ≥ 7,5 тонн)"}
+
+
+async def test_search_kpps_by_name(api):
+    from additional_functionality.slow_parsing import search_kpps
 
     async def h(req, n):
         return ok([ROW, {"id": 2, "country_id": 5, "title": "Краківець"}])
     api["handler"] = h
 
-    assert await find_data("ягод") == [17, 167]
-    assert await find_data("КРАК") == [2, 5]
-    assert await find_data("немає такого") is None
+    assert await search_kpps("ягод") == [{"id": 17, "country_id": 167, "title": "Ягодин"}]
+    assert [m["id"] for m in await search_kpps("  КРАК ")] == [2]
+    assert await search_kpps("немає такого") == []
+    assert await search_kpps("   ") == []
 
 
-async def test_find_data_returns_none_on_api_failure(api):
-    from additional_functionality.slow_parsing import find_data
+async def test_search_kpps_returns_all_variants(api):
+    """Регресія: «Лужанка» має два варіанти, раніше брався лише перший (≤ 7,5 т)."""
+    from additional_functionality.slow_parsing import search_kpps
+
+    async def h(req, n):
+        return ok([LUZH_S, LUZH_L, ROW])
+    api["handler"] = h
+
+    assert [m["id"] for m in await search_kpps("лужанка")] == [86, 79]
+    assert [m["id"] for m in await search_kpps("порожніх")] == [79]
+
+
+async def test_search_kpps_exact_title_wins(api):
+    """Натискання кнопки шле повну назву — це має дати рівно один КПП."""
+    from additional_functionality.slow_parsing import search_kpps
+
+    async def h(req, n):
+        return ok([LUZH_S, LUZH_L])
+    api["handler"] = h
+
+    assert [m["id"] for m in await search_kpps(LUZH_L["title"])] == [79]
+    assert [m["id"] for m in await search_kpps(LUZH_S["title"].upper())] == [86]
+
+
+async def test_search_kpps_returns_none_on_api_failure(api):
+    from additional_functionality.slow_parsing import search_kpps
 
     async def h(req, n):
         return web.Response(status=500)
     api["handler"] = h
-    assert await find_data("x") is None
+    assert await search_kpps("x") is None
 
 
 async def test_session_is_reused_and_recreated_after_close(api):
